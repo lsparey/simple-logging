@@ -2,6 +2,13 @@
 
 All notable changes to simple-logging. From v1.0.0 on, each release's entry is written by the Release workflow from its release notes; see [CONTRIBUTING.md](CONTRIBUTING.md#releases). Versions before v0.6.0 were early development releases of the chart only.
 
+## 1.0.3 (2026-12-22)
+
+- build: bump Go to 1.27.5 and golang.org/x/net to v0.64.0 (#73) (`38bacc4`)
+- build: bump golang.org/x/net to v0.62.0 (#64) (`9fc8272`)
+- build: bump Go builder image to 1.27.3 (`3cf2c47`)
+- build: keep @types/node on the Node runtime's major (#53) (`68213df`)
+
 ## 1.0.2 (2026-10-12)
 
 - build(deps): bump docker/setup-buildx-action from 3 to 4 (#46) (`9ed18c8`)
