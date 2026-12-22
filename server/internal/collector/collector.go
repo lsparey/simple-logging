@@ -887,29 +887,22 @@ func parseCRILogLine(line string) (ts time.Time, content string, isPartial bool)
 // connection through kube-apiserver is dropped. Remote nodes make the last two
 // far more likely, so the stream is reopened with exponential backoff until
 // the pod reaches a terminal phase, disappears, or ctx is cancelled. Each
-// reconnect resumes from the timestamp of the last line received so history
-// is not replayed (at most one second may be duplicated, because the API only
-// accepts whole-second SinceTime values).
+// reconnect resumes from the last line received. The API only accepts
+// whole-second SinceTime values, so a new stream starts by repeating up to a
+// second of lines, which are skipped.
 func (c *Collector) runAPIStream(ctx context.Context, pod *corev1.Pod, containerName string, writer *storage.SegmentWriter, resume *resumePoint, log *zap.Logger) {
-	// If some of the log is already stored, carry on from where that ends.
-	var since *metav1.Time
-	if resume != nil {
-		t := metav1.NewTime(resume.from)
-		since = &t
-	}
 
 	var probe jsonProbe
 	jsonDecided := false
 	backoff := c.apiMinBackoff
 
 	for {
-		lastLine, err := c.streamAPIOnce(ctx, pod, containerName, writer, log, since, resume, &probe, &jsonDecided)
+		received, err := c.streamAPIOnce(ctx, pod, containerName, writer, log, resume.clone(), &probe, &jsonDecided)
 		if ctx.Err() != nil {
 			return // cancelled — not an error
 		}
-		if !lastLine.IsZero() {
-			t := metav1.NewTime(lastLine)
-			since = &t
+		if received.lines != nil {
+			resume = received.resumeAfter(resume)
 			backoff = c.apiMinBackoff // progress was made, start the backoff over
 		}
 
@@ -939,9 +932,10 @@ func (c *Collector) runAPIStream(ctx context.Context, pod *corev1.Pod, container
 }
 
 // streamAPIOnce opens a single follow stream and copies lines to writer until
-// it ends. It returns the wall-clock time of the last line written (zero if
-// none) and a non-nil error if the stream failed to open or ended abnormally.
-func (c *Collector) streamAPIOnce(ctx context.Context, pod *corev1.Pod, containerName string, writer *storage.SegmentWriter, log *zap.Logger, since *metav1.Time, resume *resumePoint, probe *jsonProbe, jsonDecided *bool) (time.Time, error) {
+// it ends, starting from resume (nil for the whole log). It returns the end of
+// what it received and a non-nil error if the stream failed to open or ended
+// abnormally.
+func (c *Collector) streamAPIOnce(ctx context.Context, pod *corev1.Pod, containerName string, writer *storage.SegmentWriter, log *zap.Logger, resume *resumePoint, probe *jsonProbe, jsonDecided *bool) (received receivedLines, err error) {
 	// PodInfo.json_logging is a single pod-level flag, so only the default
 	// container's probe feeds it (see runFileTail).
 	isDefaultContainer := containerName == defaultContainer(pod)
@@ -949,20 +943,22 @@ func (c *Collector) streamAPIOnce(ctx context.Context, pod *corev1.Pod, containe
 	logOpts := &corev1.PodLogOptions{
 		Container:  containerName,
 		Follow:     true,
-		SinceTime:  since,
 		Timestamps: true,
+	}
+	if resume != nil {
+		since := metav1.NewTime(resume.from)
+		logOpts.SinceTime = &since
 	}
 	req := c.cs.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, logOpts)
 
 	stream, err := req.Stream(ctx)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("open log stream: %w", err)
+		return received, fmt.Errorf("open log stream: %w", err)
 	}
 	defer stream.Close()
 
 	log.Info("log stream started")
 
-	var lastLine time.Time
 	// Lines are read with a cap rather than a bufio.Scanner, whose fixed
 	// buffer fails on one long line: the stream would end, reconnect from
 	// just before that line, and fail on it again forever.
@@ -971,9 +967,9 @@ func (c *Collector) streamAPIOnce(ctx context.Context, pod *corev1.Pod, containe
 		rawLine, readErr := storage.ReadCappedLine(reader, storage.MaxLineBytes)
 		if readErr != nil && rawLine == "" {
 			if readErr == io.EOF {
-				return lastLine, nil
+				return received, nil
 			}
-			return lastLine, readErr
+			return received, readErr
 		}
 
 		// Timestamps: true prefixes each line with "<RFC3339Nano> ". Split it
@@ -1002,7 +998,7 @@ func (c *Collector) streamAPIOnce(ctx context.Context, pod *corev1.Pod, containe
 		if !resume.skip(lineTS, line) {
 			c.writeLogLine(writer, pod.Namespace, pod.Name, containerName, lineTS, line)
 		}
-		lastLine = lineTS
+		received.add(lineTS, line)
 
 		// A final line without a trailing newline comes back with the error
 		// that ended the stream.
@@ -1010,11 +1006,11 @@ func (c *Collector) streamAPIOnce(ctx context.Context, pod *corev1.Pod, containe
 			break
 		}
 		if readErr != nil {
-			return lastLine, readErr
+			return received, readErr
 		}
 	}
 	log.Debug("log stream ended")
-	return lastLine, nil
+	return received, nil
 }
 
 // podFinished reports whether the pod has reached a terminal phase or no

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,49 +54,104 @@ func TestFileTail_ResumesIntoAFileRotatedWhileStopped(t *testing.T) {
 	f.expect(9)
 }
 
-// TestAPIStream_ResumesWhereItStoppedAfterARestart serves the pod log API the
-// way the kubelet does: whole lines from SinceTime, to the second.
-func TestAPIStream_ResumesWhereItStoppedAfterARestart(t *testing.T) {
-	f := newTailFixture(t)
-	f.pod.Spec.NodeName = "node-b"
-	f.pod.Status.Phase = corev1.PodSucceeded
-	logged := 5
+// podLogServer serves the pod log API the way the kubelet does: whole lines
+// from SinceTime, to the second. lines is called for each log request and
+// returns how many lines the pod has logged, at two a second.
+func podLogServer(t *testing.T, phase corev1.PodPhase, lines func() int) kubernetes.Interface {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/log") {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"kind":"Pod","apiVersion":"v1","metadata":{"name":"local-pod","namespace":"default","uid":"uid-1"},"status":{"phase":"Succeeded"}}`)
+			fmt.Fprintf(w, `{"kind":"Pod","apiVersion":"v1","metadata":{"name":"local-pod","namespace":"default","uid":"uid-1"},"status":{"phase":%q}}`, phase)
 			return
 		}
 		var since time.Time
 		if s := r.URL.Query().Get("sinceTime"); s != "" {
 			since, _ = time.Parse(time.RFC3339, s)
 		}
-		for n := range logged {
-			// Two lines a second, so whole-second SinceTime overlaps.
+		for n := range lines() {
 			ts := tailBase.Add(time.Duration(n) * 500 * time.Millisecond)
 			if !ts.Before(since) {
-				_, _ = io.WriteString(w, fmt.Sprintf("%s line-%04d\n", ts.Format(time.RFC3339Nano), n))
+				fmt.Fprintf(w, "%s line-%04d\n", ts.Format(time.RFC3339Nano), n)
 			}
 		}
 	}))
-	defer srv.Close()
-	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	t.Cleanup(srv.Close)
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL, QPS: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := func(want int) {
-		t.Helper()
+	return cs
+}
+
+func TestAPIStream_ResumesWhereItStoppedAfterARestart(t *testing.T) {
+	f := newTailFixture(t)
+	f.pod.Spec.NodeName = "node-b"
+	var logged atomic.Int64
+	cs := podLogServer(t, corev1.PodSucceeded, func() int { return int(logged.Load()) })
+	for _, n := range []int{5, 9, 9} {
+		logged.Store(int64(n))
 		coll := New(cs, f.logsRoot, f.nodeLogs, zap.NewNop(), WithNodeName("node-a"))
-		defer coll.Close()
 		coll.OnAdd(f.pod)
-		f.expect(want)
+		f.expect(n)
 		time.Sleep(100 * time.Millisecond)
-		f.expectNow(want)
+		f.expectNow(n)
+		coll.Close()
 	}
-	run(5)
-	logged = 9
-	run(9)
-	run(9)
+}
+
+// TestAPIStream_ReconnectingRepeatsNothing covers a quiet pod whose stream
+// keeps being dropped: SinceTime is a whole second, so each new stream begins
+// with lines the last one already delivered.
+func TestAPIStream_ReconnectingRepeatsNothing(t *testing.T) {
+	f := newTailFixture(t)
+	f.pod.Spec.NodeName = "node-b"
+	var requests atomic.Int64
+	// A new line every third stream, up to 8.
+	cs := podLogServer(t, corev1.PodRunning, func() int { return min(2+int(requests.Add(1))/3, 8) })
+	coll := New(cs, f.logsRoot, f.nodeLogs, zap.NewNop(), WithNodeName("node-a"))
+	coll.apiMinBackoff, coll.apiMaxBackoff = time.Millisecond, time.Millisecond
+	defer coll.Close()
+	coll.OnAdd(f.pod)
+	if !waitFor(t, 10*time.Second, func() bool { return requests.Load() > 30 }) {
+		t.Fatal("stream was not reopened")
+	}
+	f.expectNow(8)
+}
+
+// TestReceivedLines_KeepsWhatACutShortStreamDidNotRepeat: a stream that drops
+// while still repeating stored lines must not make the rest look new.
+func TestReceivedLines_KeepsWhatACutShortStreamDidNotRepeat(t *testing.T) {
+	line := func(ts time.Time, s string) string { return storedLine(ts, "ns", "p", "c", s) }
+	late := tailBase.Add(700 * time.Millisecond)
+	stored := &resumePoint{from: tailBase.Add(-time.Second), stored: map[string]int{
+		line(tailBase.Add(-time.Second), "old"): 1, line(tailBase, "a"): 1, line(late, "b"): 1, line(late, "c"): 2,
+	}}
+	var got receivedLines
+	if got.resumeAfter(stored) != stored {
+		t.Error("a stream that delivered nothing should leave the resume point alone")
+	}
+	got.add(tailBase, line(tailBase, "a"))
+	r := got.resumeAfter(stored)
+	if !r.from.Equal(tailBase) || len(r.stored) != 3 {
+		t.Errorf("from %s, stored %v", r.from, r.stored)
+	}
+	// Each stream works on its own copy, so skipping there leaves r complete.
+	if c := r.clone(); !c.skip(tailBase, line(tailBase, "a")) || c.skip(tailBase, line(tailBase, "a")) {
+		t.Error("the copy should skip the line once")
+	}
+	for _, s := range []string{"a", "b", "c", "c"} {
+		ts := late
+		if s == "a" {
+			ts = tailBase
+		}
+		if !r.skip(ts, line(ts, s)) {
+			t.Errorf("%q would be stored again", s)
+		}
+	}
+	if r.skip(late, line(late, "d")) {
+		t.Error("a new line would be skipped")
+	}
 }
 
 // TestFileTail_ResumesBetweenLinesWithTheSameTimestamp: the last stored

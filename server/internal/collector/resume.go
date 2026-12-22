@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -56,6 +57,50 @@ func (r *resumePoint) skip(ts time.Time, line string) bool {
 	}
 	r.stored[line]--
 	return true
+}
+
+// receivedLines tracks the end of what one API stream delivered, for the next
+// stream to resume from. The zero value is ready to use.
+type receivedLines struct {
+	second time.Time // the latest second any line is stamped with
+	lines  map[string]int
+}
+
+func (l *receivedLines) add(ts time.Time, line string) {
+	second := ts.Truncate(time.Second)
+	if l.lines == nil || second.After(l.second) {
+		l.second, l.lines = second, map[string]int{}
+	}
+	if !ts.Before(l.second) {
+		l.lines[storage.CapLine(line)]++
+	}
+}
+
+// resumeAfter returns where the next stream should resume, given that this
+// one resumed from previous. Lines previous knew of are kept: this stream may
+// have ended before it had repeated them all.
+func (l *receivedLines) resumeAfter(previous *resumePoint) *resumePoint {
+	if l.lines == nil {
+		return previous
+	}
+	next := &resumePoint{from: l.second, stored: maps.Clone(l.lines)}
+	if previous != nil {
+		for line, n := range previous.stored {
+			stamp, _, _ := strings.Cut(line, " ")
+			if ts, err := time.Parse(time.RFC3339Nano, stamp); err == nil && !ts.Before(next.from) {
+				next.stored[line] = max(next.stored[line], n)
+			}
+		}
+	}
+	return next
+}
+
+// clone returns a copy whose skip calls don't affect r.
+func (r *resumePoint) clone() *resumePoint {
+	if r == nil {
+		return nil
+	}
+	return &resumePoint{from: r.from, stored: maps.Clone(r.stored)}
 }
 
 // loadResumePoint finds where the stored log of a container ends. It returns
