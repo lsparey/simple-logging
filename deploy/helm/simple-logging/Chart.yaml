@@ -10,5 +10,5 @@ keywords:
   - logging
   - logs
   - kubernetes
-version: 1.0.3
-appVersion: "1.0.3"
+version: 1.0.4
+appVersion: "1.0.4"
