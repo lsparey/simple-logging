@@ -1,8 +1,10 @@
 name: Security scan
 
 # PRs are scanned before merge (see test.yml). This re-scans the published
-# image weekly, since new CVEs are disclosed against images that have
-# already shipped.
+# images weekly, since new CVEs are disclosed against images that have
+# already shipped: `latest`, built from main, and the released version that
+# the chart installs by default. If only the released image fails, main is
+# already fixed and needs a release.
 on:
   schedule:
     - cron: '0 6 * * 1'
@@ -10,14 +12,36 @@ on:
 
 jobs:
   trivy:
-    name: Scan published image
+    name: Scan published image (${{ matrix.image }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [latest, released]
 
     steps:
-      - name: Scan lsparey/simple-logging:latest
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Resolve image tag
+        id: image
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          tag="$IMAGE"
+          if [[ "$IMAGE" == released ]]; then
+            tag="$(sed -n 's/^appVersion: *"\(.*\)"$/\1/p' deploy/helm/simple-logging/Chart.yaml)"
+          fi
+          if [[ -z "$tag" ]]; then
+            echo "Could not read appVersion from Chart.yaml" >&2
+            exit 1
+          fi
+          echo "ref=lsparey/simple-logging:$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Scan ${{ steps.image.outputs.ref }}
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: lsparey/simple-logging:latest
+          image-ref: ${{ steps.image.outputs.ref }}
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: '1'
