@@ -11,7 +11,7 @@ import (
 
 // minWriteBackoff and maxWriteBackoff bound how long a SegmentWriter waits
 // before retrying after a write failure (e.g. a temporarily full or
-// read-only volume). They are vars, not consts, so tests can shrink them.
+// read-only volume). They are vars, not consts, so tests can change them.
 var (
 	minWriteBackoff = time.Second
 	maxWriteBackoff = 30 * time.Second

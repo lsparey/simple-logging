@@ -262,14 +262,28 @@ func TestSegmentWriter_SequentialWritesPreserveOrder(t *testing.T) {
 	}
 }
 
+// holdBackoff makes a writer's backoff window outlast the test, which ends it
+// with endBackoff. A window short enough to wait for could also elapse while
+// the writer syncs a segment to a slow disk.
+func holdBackoff(t *testing.T) {
+	t.Helper()
+	origMin, origMax := minWriteBackoff, maxWriteBackoff
+	minWriteBackoff, maxWriteBackoff = time.Hour, time.Hour
+	t.Cleanup(func() { minWriteBackoff, maxWriteBackoff = origMin, origMax })
+}
+
+// endBackoff ends w's current backoff window as if it had elapsed.
+func endBackoff(w *SegmentWriter) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.unhealthyUntil = time.Now()
+}
+
 // TestSegmentWriter_BacksOffAfterWriteFailure verifies that a failed write is
 // dropped rather than retried on every subsequent call, and that the writer
 // recovers automatically once the backoff window elapses.
 func TestSegmentWriter_BacksOffAfterWriteFailure(t *testing.T) {
-	origMin, origMax := minWriteBackoff, maxWriteBackoff
-	minWriteBackoff = 20 * time.Millisecond
-	maxWriteBackoff = 20 * time.Millisecond
-	t.Cleanup(func() { minWriteBackoff, maxWriteBackoff = origMin, origMax })
+	holdBackoff(t)
 
 	dir := t.TempDir()
 	w, err := NewSegmentWriter(dir, "ns", "pod", "app")
@@ -306,7 +320,7 @@ func TestSegmentWriter_BacksOffAfterWriteFailure(t *testing.T) {
 		t.Fatal("expected write to still fail immediately during the backoff window")
 	}
 
-	time.Sleep(40 * time.Millisecond) // let the (shrunk) backoff elapse
+	endBackoff(w)
 
 	if ok := w.Write(day2, "recovered"); !ok {
 		t.Fatal("expected write to succeed once the backoff elapsed and the path was clear")
@@ -323,9 +337,7 @@ func TestSegmentWriter_BacksOffAfterWriteFailure(t *testing.T) {
 
 func TestSegmentWriter_ReportsDropStateChanges(t *testing.T) {
 	logsRoot := t.TempDir()
-	origMin, origMax := minWriteBackoff, maxWriteBackoff
-	minWriteBackoff, maxWriteBackoff = 20*time.Millisecond, 20*time.Millisecond
-	t.Cleanup(func() { minWriteBackoff, maxWriteBackoff = origMin, origMax })
+	holdBackoff(t)
 
 	w, err := NewSegmentWriter(logsRoot, "ns", "pod", "app")
 	if err != nil {
@@ -353,7 +365,7 @@ func TestSegmentWriter_ReportsDropStateChanges(t *testing.T) {
 	if err := os.Remove(blocked); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(2 * minWriteBackoff)
+	endBackoff(w)
 	if !w.Write(ts, "written") {
 		t.Fatal("expected the write to succeed after recovery")
 	}
