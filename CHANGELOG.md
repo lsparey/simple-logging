@@ -2,6 +2,10 @@
 
 All notable changes to simple-logging. From v1.0.0 on, each release's entry is written by the Release workflow from its release notes; see [CONTRIBUTING.md](CONTRIBUTING.md#releases). Versions before v0.6.0 were early development releases of the chart only.
 
+## 1.0.5 (2026-12-22)
+
+- fix: keep collecting logs after file rotation and collector restarts (#76) (`8536285`)
+
 ## 1.0.4 (2026-12-22)
 
 - perf: stop reading a workload's whole history to show one page (#75) (`cf5c9b3`)
