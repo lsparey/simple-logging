@@ -216,68 +216,107 @@ func (s *LogService) mergedLogsPage(ctx context.Context, namespace string, pods 
 	afterTime := time.Unix(0, afterNanos)
 	beforeTime := time.Unix(0, beforeNanos)
 
-	// Scan every file but retain only the requested page. Previously every
-	// matching line was held in memory before truncating to pageSize.
-	h := &logEntryHeap{newest: reversed}
-	heap.Init(h)
-	var insertIdx int
-	var matchingCount int
-
+	var files []mergeFile
 	for _, pod := range pods {
 		chunks, err := podChunks(s.logsRoot, namespace, pod)
 		if err != nil {
 			return nil, "", "", connect.NewError(connect.CodeInternal, fmt.Errorf("list log segments: %v", err))
 		}
 		for _, chunk := range chunks {
-			f, err := os.Open(chunk.path)
+			date, err := storage.SegmentDate(chunk.segment + ".log")
 			if err != nil {
-				if os.IsNotExist(err) {
-					continue
-				}
-				return nil, "", "", connect.NewError(connect.CodeInternal, fmt.Errorf("open log segment: %v", err))
+				continue // unreachable: podChunks only returns valid segments
 			}
+			file := mergeFile{path: chunk.path, start: date, end: date.AddDate(0, 0, 1), order: len(files)}
+			files = append(files, file)
+		}
+	}
+	// Read the files nearest the requested edge first, so the page fills from
+	// the lines that belong on it.
+	sort.SliceStable(files, func(i, j int) bool {
+		if reversed {
+			return files[i].start.After(files[j].start)
+		}
+		return files[i].start.Before(files[j].start)
+	})
 
-			scanner := storage.NewLineScanner(f)
-			for scanner.Scan() {
-				if err := ctx.Err(); err != nil {
-					f.Close()
-					return nil, "", "", err
-				}
-				line := scanner.Text()
-				ts := parseLineTimestamp(line)
+	// Retain only the requested page while scanning, and stop at the first
+	// file too far from the edge to change it. A line is always stored in the
+	// segment for its own UTC date, so a file's date bounds its timestamps.
+	h := &logEntryHeap{newest: reversed}
+	heap.Init(h)
+	var hasMore bool
 
-				if !startTime.IsZero() && ts.Before(startTime) {
-					continue
-				}
-				if !endTime.IsZero() && ts.After(endTime) {
-					continue
-				}
-				// Forward cursor: skip lines at or before afterTime.
-				if afterNanos > 0 && !ts.After(afterTime) {
-					continue
-				}
-				// Backward cursor: skip lines at or after beforeTime.
-				if beforeNanos > 0 && !ts.Before(beforeTime) {
-					continue
-				}
-				heap.Push(h, logEntry{ts: ts, idx: insertIdx, line: line})
-				insertIdx++
-				matchingCount++
-				if h.Len() > pageSize {
-					heap.Pop(h)
-				}
+	for _, file := range files {
+		if !startTime.IsZero() && !file.end.After(startTime) {
+			continue
+		}
+		if !endTime.IsZero() && file.start.After(endTime) {
+			continue
+		}
+		if afterNanos > 0 && !file.end.After(afterTime) {
+			continue
+		}
+		if beforeNanos > 0 && !file.start.Before(beforeTime) {
+			continue
+		}
+		// Past this point the files only tell us whether there is another
+		// page, which one matching line settles.
+		pageDone := h.Len() == pageSize && h.beyondEdge(file)
+		if pageDone && hasMore {
+			break
+		}
+
+		f, err := os.Open(file.path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
 			}
-			scanErr := scanner.Err()
-			f.Close()
-			if scanErr != nil {
-				return nil, "", "", connect.NewError(connect.CodeInternal, fmt.Errorf("read log segment %s: %v", chunk.path, scanErr))
+			return nil, "", "", connect.NewError(connect.CodeInternal, fmt.Errorf("open log segment: %v", err))
+		}
+
+		scanner := storage.NewLineScanner(f)
+		for lineNo := 0; scanner.Scan(); lineNo++ {
+			if err := ctx.Err(); err != nil {
+				f.Close()
+				return nil, "", "", err
 			}
+			line := scanner.Text()
+			ts := parseLineTimestamp(line)
+
+			if !startTime.IsZero() && ts.Before(startTime) {
+				continue
+			}
+			if !endTime.IsZero() && ts.After(endTime) {
+				continue
+			}
+			// Forward cursor: skip lines at or before afterTime.
+			if afterNanos > 0 && !ts.After(afterTime) {
+				continue
+			}
+			// Backward cursor: skip lines at or after beforeTime.
+			if beforeNanos > 0 && !ts.Before(beforeTime) {
+				continue
+			}
+			if pageDone {
+				hasMore = true
+				break
+			}
+			heap.Push(h, logEntry{ts: ts, file: file.order, lineNo: lineNo, line: line})
+			if h.Len() > pageSize {
+				heap.Pop(h)
+				hasMore = true
+			}
+		}
+		scanErr := scanner.Err()
+		f.Close()
+		if scanErr != nil {
+			return nil, "", "", connect.NewError(connect.CodeInternal, fmt.Errorf("read log segment %s: %v", file.path, scanErr))
 		}
 	}
 
 	page := h.entries
 	sort.Slice(page, func(i, j int) bool { return logEntryLess(page[i], page[j]) })
-	hasMore := matchingCount > len(page)
 
 	lines = make([]string, len(page))
 	for i, entry := range page {
