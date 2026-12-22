@@ -215,8 +215,7 @@ func (w *SegmentWriter) rollToLocked(date string) error {
 
 // HasContent reports whether this pod/container already had log segments on
 // disk before this writer was constructed (or has since written any). Used to
-// decide whether to write a restart separator and whether to skip replaying
-// historical logs from the Kubernetes API.
+// decide whether to write a restart separator.
 func (w *SegmentWriter) HasContent() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
