@@ -198,8 +198,33 @@ func TestFileTail_FollowsRotationWithoutEvents(t *testing.T) {
 	if err := os.Mkdir(f.dir, 0755); err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(100 * time.Millisecond) // let the events of the move itself pass
 	f.append("0.log", criLines(5, 10))
 	f.expect(10)
+}
+
+func TestNextTailFile(t *testing.T) {
+	f := newTailFixture(t)
+	path, nextPath := filepath.Join(f.dir, "0.log"), filepath.Join(f.dir, "1.log")
+	f.append("0.log", "a")
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	check := func(when string, want tailStep) {
+		t.Helper()
+		if got := nextTailFile(file, path, nextPath); got != want {
+			t.Errorf("%s: got %d, want %d", when, got, want)
+		}
+	}
+	check("same file", tailSameFile)
+	f.rotate("rotated")
+	check("renamed, not replaced yet", tailSameFile)
+	f.append("1.log", "c")
+	check("restarted before a replacement appeared", tailRestarted)
+	f.append("0.log", "b")
+	check("rotated, then restarted", tailRotated)
 }
 
 func TestFileTail_JoinsAPartialLineSplitByRotation(t *testing.T) {

@@ -430,21 +430,28 @@ func (c *Collector) runStream(ctx context.Context, pod *corev1.Pod, containerNam
 		}
 	})
 
+	// Read before anything new is written.
+	resume, err := loadResumePoint(c.logsRoot, pod.Namespace, pod.Name, containerName)
+	if err != nil {
+		log.Warn("failed to find where the stored log ends, continuing from now", zap.Error(err))
+		resume = &resumePoint{from: time.Now()}
+	}
+
 	// Write a separator line when a pod restarts so log consumers can identify
 	// the boundary between distinct container lifecycles.
 	if isRestart && writer.HasContent() {
 		now := time.Now().UTC()
 		sep := storedLine(now, pod.Namespace, pod.Name, containerName,
-			fmt.Sprintf("--- pod restarted at %s ---", now.Format(time.RFC3339)))
+			fmt.Sprintf(podRestartedPrefix+"%s ---", now.Format(time.RFC3339)))
 		if ok := writer.Write(now, sep); !ok {
 			log.Warn("failed to write restart separator, dropped")
 		}
 	}
 
 	if fileTail {
-		c.runFileTail(ctx, pod, containerName, writer, log)
+		c.runFileTail(ctx, pod, containerName, writer, resume, log)
 	} else {
-		c.runAPIStream(ctx, pod, containerName, writer, log)
+		c.runAPIStream(ctx, pod, containerName, writer, resume, log)
 	}
 }
 
@@ -481,6 +488,9 @@ func podLogDirName(pod *corev1.Pod) string {
 // the runtime start a new <restartCount>.log. The open file is then the
 // renamed one, so it is read to its end before moving to the new file.
 //
+// If resume is not nil, some of the log is already stored, and the tail starts
+// where that ends, including in files the container has since moved on from.
+//
 // inotify (via fsnotify) is used to wake the goroutine only when data is
 // written. When inotify is unavailable the implementation falls back to
 // polling at 500ms intervals.
@@ -489,7 +499,7 @@ func podLogDirName(pod *corev1.Pod) string {
 //
 //	CRI:    <RFC3339Nano> <stream> <flag> <content>
 //	Docker: {"log":"<content>\n","stream":"stdout","time":"..."}
-func (c *Collector) runFileTail(ctx context.Context, pod *corev1.Pod, containerName string, writer *storage.SegmentWriter, log *zap.Logger) {
+func (c *Collector) runFileTail(ctx context.Context, pod *corev1.Pod, containerName string, writer *storage.SegmentWriter, resume *resumePoint, log *zap.Logger) {
 	// PodInfo.json_logging is a single pod-level flag, so only the default
 	// container's probe feeds it — otherwise whichever container's probe
 	// decided most recently would arbitrarily win.
@@ -500,10 +510,6 @@ func (c *Collector) runFileTail(ctx context.Context, pod *corev1.Pod, containerN
 	// The file for the currently-running container is named after its restart
 	// count. A container on its third run writes to 2.log, not 0.log.
 	restartCount := containerRestartCount(pod, containerName)
-
-	// Only skip pre-existing history on the very first file we open. After a
-	// container restart we always read from the start of the new file.
-	seekToEnd := writer.HasContent()
 
 	var partial strings.Builder
 	var partialTS time.Time
@@ -581,6 +587,7 @@ func (c *Collector) runFileTail(ctx context.Context, pod *corev1.Pod, containerN
 			lineTS = partialTS
 		}
 
+		line := storedLine(lineTS, pod.Namespace, pod.Name, containerName, logContent)
 		// Probe the first jsonProbeLines non-empty lines to detect JSON logging.
 		if !jsonDecided {
 			if decided, isJSON := probe.observe(logContent); decided {
@@ -591,8 +598,22 @@ func (c *Collector) runFileTail(ctx context.Context, pod *corev1.Pod, containerN
 			}
 		}
 
-		line := storedLine(lineTS, pod.Namespace, pod.Name, containerName, logContent)
+		if resume.skip(lineTS, line) {
+			return
+		}
 		c.writeLogLine(writer, pod.Namespace, pod.Name, containerName, lineTS, line)
+	}
+
+	readBacklog := func(path string) error {
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err := seekToTime(f, resume.from); err != nil {
+			return err
+		}
+		return (&lineReader{r: bufio.NewReader(f)}).drain(ctx, handleLine)
 	}
 
 	for {
@@ -615,40 +636,35 @@ func (c *Collector) runFileTail(ctx context.Context, pod *corev1.Pod, containerN
 			}
 		}
 
-		if seekToEnd {
-			if _, err := f.Seek(0, io.SeekEnd); err != nil {
-				log.Warn("failed to seek to end of log file", zap.Error(err))
+		if resume != nil {
+			// f is already open, so a rotation from here on is noticed below.
+			backlog, err := tailBacklog(containerDir, restartCount, f, resume.from)
+			if err != nil {
+				log.Warn("failed to list earlier log files", zap.Error(err))
 			}
-			seekToEnd = false
+			for _, path := range backlog {
+				if err := readBacklog(path); err != nil && ctx.Err() == nil {
+					log.Warn("failed to read earlier log file", zap.String("path", path), zap.Error(err))
+				}
+			}
+			if err := seekToTime(f, resume.from); err != nil {
+				log.Warn("failed to find where to resume in log file, reading all of it", zap.Error(err))
+				_, _ = f.Seek(0, io.SeekStart)
+			}
 		}
 
 		log.Info("log file tail started", zap.String("path", logPath))
 
-		// drain stores every line up to the current end of f. A line whose
-		// end has not been written yet is kept until the next call.
-		reader := bufio.NewReader(f)
-		unfinished := ""
-		drain := func() error {
-			for ctx.Err() == nil {
-				data, err := reader.ReadString('\n')
-				unfinished += data
-				if err == io.EOF {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				handleLine(strings.TrimRight(unfinished, "\n"))
-				unfinished = ""
-			}
-			return ctx.Err()
-		}
+		lines := &lineReader{r: bufio.NewReader(f)}
+		drain := func() error { return lines.drain(ctx, handleLine) }
 
 		// Read f until there is a later file to move to.
 		next := tailSameFile
 		for next == tailSameFile {
 			err := drain()
 			if err == nil {
+				// Caught up: everything from here on is new.
+				resume = nil
 				next = nextTailFile(f, logPath, nextLogPath)
 				switch next {
 				case tailSameFile:
@@ -693,12 +709,36 @@ func (c *Collector) runFileTail(ctx context.Context, pod *corev1.Pod, containerN
 		restartCount++
 		now := time.Now().UTC()
 		sep := storedLine(now, pod.Namespace, pod.Name, containerName,
-			fmt.Sprintf("--- container restarted at %s ---", now.Format(time.RFC3339)))
+			fmt.Sprintf(containerRestartedPrefix+"%s ---", now.Format(time.RFC3339)))
 		if ok := writer.Write(now, sep); !ok {
 			log.Warn("failed to write restart separator, dropped")
 		}
 		partial.Reset()
 	}
+}
+
+// lineReader reads lines from a file that is still being written to.
+type lineReader struct {
+	r          *bufio.Reader
+	unfinished string // a last line whose end has not been written yet
+}
+
+// drain calls handle for every line up to the current end of the file. It
+// can be called again once the file has grown.
+func (l *lineReader) drain(ctx context.Context, handle func(line string)) error {
+	for ctx.Err() == nil {
+		data, err := l.r.ReadString('\n')
+		l.unfinished += data
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		handle(strings.TrimRight(l.unfinished, "\n"))
+		l.unfinished = ""
+	}
+	return ctx.Err()
 }
 
 // tailStep is what a file tail does once it reaches the end of its open file.
@@ -850,12 +890,11 @@ func parseCRILogLine(line string) (ts time.Time, content string, isPartial bool)
 // reconnect resumes from the timestamp of the last line received so history
 // is not replayed (at most one second may be duplicated, because the API only
 // accepts whole-second SinceTime values).
-func (c *Collector) runAPIStream(ctx context.Context, pod *corev1.Pod, containerName string, writer *storage.SegmentWriter, log *zap.Logger) {
-	// If we already have a log file for this pod, skip replaying the full
-	// historical log. The stored file already contains the history.
+func (c *Collector) runAPIStream(ctx context.Context, pod *corev1.Pod, containerName string, writer *storage.SegmentWriter, resume *resumePoint, log *zap.Logger) {
+	// If some of the log is already stored, carry on from where that ends.
 	var since *metav1.Time
-	if writer.HasContent() {
-		t := metav1.NewTime(time.Now().Add(-time.Second))
+	if resume != nil {
+		t := metav1.NewTime(resume.from)
 		since = &t
 	}
 
@@ -864,7 +903,7 @@ func (c *Collector) runAPIStream(ctx context.Context, pod *corev1.Pod, container
 	backoff := c.apiMinBackoff
 
 	for {
-		lastLine, err := c.streamAPIOnce(ctx, pod, containerName, writer, log, since, &probe, &jsonDecided)
+		lastLine, err := c.streamAPIOnce(ctx, pod, containerName, writer, log, since, resume, &probe, &jsonDecided)
 		if ctx.Err() != nil {
 			return // cancelled — not an error
 		}
@@ -902,7 +941,7 @@ func (c *Collector) runAPIStream(ctx context.Context, pod *corev1.Pod, container
 // streamAPIOnce opens a single follow stream and copies lines to writer until
 // it ends. It returns the wall-clock time of the last line written (zero if
 // none) and a non-nil error if the stream failed to open or ended abnormally.
-func (c *Collector) streamAPIOnce(ctx context.Context, pod *corev1.Pod, containerName string, writer *storage.SegmentWriter, log *zap.Logger, since *metav1.Time, probe *jsonProbe, jsonDecided *bool) (time.Time, error) {
+func (c *Collector) streamAPIOnce(ctx context.Context, pod *corev1.Pod, containerName string, writer *storage.SegmentWriter, log *zap.Logger, since *metav1.Time, resume *resumePoint, probe *jsonProbe, jsonDecided *bool) (time.Time, error) {
 	// PodInfo.json_logging is a single pod-level flag, so only the default
 	// container's probe feeds it (see runFileTail).
 	isDefaultContainer := containerName == defaultContainer(pod)
@@ -960,7 +999,9 @@ func (c *Collector) streamAPIOnce(ctx context.Context, pod *corev1.Pod, containe
 		}
 
 		line := storedLine(lineTS, pod.Namespace, pod.Name, containerName, content)
-		c.writeLogLine(writer, pod.Namespace, pod.Name, containerName, lineTS, line)
+		if !resume.skip(lineTS, line) {
+			c.writeLogLine(writer, pod.Namespace, pod.Name, containerName, lineTS, line)
+		}
 		lastLine = lineTS
 
 		// A final line without a trailing newline comes back with the error
