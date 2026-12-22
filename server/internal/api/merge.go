@@ -17,9 +17,18 @@ import (
 // logEntry is a single log line together with its parsed timestamp, used for
 // merge-sorting across multiple pod log files.
 type logEntry struct {
-	ts   time.Time
-	idx  int // global insertion order, used as a tiebreaker for equal timestamps
-	line string
+	ts     time.Time
+	file   int // mergeFile.order, then lineNo, break ties between equal timestamps
+	lineNo int
+	line   string
+}
+
+// mergeFile is one segment to merge. Its lines' timestamps are all within
+// [start, end), its UTC day.
+type mergeFile struct {
+	path       string
+	start, end time.Time
+	order      int // position by pod, date and container, whatever order files are read in
 }
 
 // logEntryHeap retains one bounded edge of the result set. For newest pages,
@@ -48,11 +57,24 @@ func (h *logEntryHeap) Pop() interface{} {
 	return x
 }
 
-func logEntryLess(a, b logEntry) bool {
-	if a.ts.Equal(b.ts) {
-		return a.idx < b.idx
+// beyondEdge reports whether every line in file sorts past the retained
+// entries, so that none could displace one. The heap must not be empty.
+func (h logEntryHeap) beyondEdge(file mergeFile) bool {
+	edge := h.entries[0].ts
+	if h.newest {
+		return !file.end.After(edge)
 	}
-	return a.ts.Before(b.ts)
+	return file.start.After(edge)
+}
+
+func logEntryLess(a, b logEntry) bool {
+	if !a.ts.Equal(b.ts) {
+		return a.ts.Before(b.ts)
+	}
+	if a.file != b.file {
+		return a.file < b.file
+	}
+	return a.lineNo < b.lineNo
 }
 
 // encodeForwardNanosToken encodes a "lines after this timestamp" cursor.
