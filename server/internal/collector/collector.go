@@ -37,6 +37,14 @@ const (
 	// apiStreamMaxBackoff caps the reconnect delay so a pod stuck in
 	// CrashLoopBackOff costs at most one log request per interval.
 	apiStreamMaxBackoff = 30 * time.Second
+
+	// tailRecheckInterval is how often an idle file tail looks at its files
+	// again even without an inotify event, so a missed event delays lines
+	// instead of losing them.
+	tailRecheckInterval = 5 * time.Second
+	// tailRotationGrace is how long a rotated file is still read after its
+	// replacement appears, for lines the runtime was already writing to it.
+	tailRotationGrace = 500 * time.Millisecond
 )
 
 type jsonProbe struct {
@@ -104,6 +112,10 @@ type Collector struct {
 	// They are fields so tests can shorten them.
 	apiMinBackoff time.Duration
 	apiMaxBackoff time.Duration
+	// recheckInterval and rotationGrace are tailRecheckInterval and
+	// tailRotationGrace, as fields for the same reason.
+	recheckInterval time.Duration
+	rotationGrace   time.Duration
 
 	mu      sync.Mutex
 	wg      sync.WaitGroup
@@ -159,6 +171,8 @@ func NewWithIndexes(cs kubernetes.Interface, logsRoot, nodeLogsRoot string, log 
 		log:                  log,
 		apiMinBackoff:        apiStreamMinBackoff,
 		apiMaxBackoff:        apiStreamMaxBackoff,
+		recheckInterval:      tailRecheckInterval,
+		rotationGrace:        tailRotationGrace,
 		streams:              make(map[containerKey]*activeStream),
 		activeContainerCount: make(map[podKey]int),
 		jsonLogging:          make(map[podKey]bool),
@@ -462,6 +476,11 @@ func podLogDirName(pod *corev1.Pod) string {
 // The current file is always <restartCount>.log. When a container restarts,
 // <restartCount+1>.log is created and we switch to it automatically.
 //
+// The kubelet also rotates the current file once it reaches
+// containerLogMaxSize: it renames it to <restartCount>.log.<timestamp> and has
+// the runtime start a new <restartCount>.log. The open file is then the
+// renamed one, so it is read to its end before moving to the new file.
+//
 // inotify (via fsnotify) is used to wake the goroutine only when data is
 // written. When inotify is unavailable the implementation falls back to
 // polling at 500ms intervals.
@@ -510,7 +529,8 @@ func (c *Collector) runFileTail(ctx context.Context, pod *corev1.Pod, containerN
 	}
 
 	// waitForWrite blocks until fsnotify signals a write/create on the watched
-	// directory, or the 500ms polling fallback fires, or ctx is cancelled.
+	// directory, or recheckInterval passes, or (without fsnotify) the 500ms
+	// polling fallback fires, or ctx is cancelled.
 	// Returns false if the context is done.
 	waitForWrite := func() bool {
 		if watcher != nil {
@@ -525,6 +545,8 @@ func (c *Collector) runFileTail(ctx context.Context, pod *corev1.Pod, containerN
 				return true
 			case <-watcher.Errors:
 				return true // treat watcher errors as a wake-up; next read will clarify
+			case <-time.After(c.recheckInterval):
+				return true
 			}
 		}
 		// Polling fallback.
@@ -534,6 +556,43 @@ func (c *Collector) runFileTail(ctx context.Context, pod *corev1.Pod, containerN
 		case <-time.After(500 * time.Millisecond):
 			return true
 		}
+	}
+
+	// handleLine parses one line of the CRI/Docker-JSON format, reassembles
+	// partial lines, and stores the result.
+	handleLine := func(rawLine string) {
+		lineTS, content, isPartial := parseCRILogLine(rawLine)
+		if isPartial {
+			if partial.Len() == 0 {
+				partialTS = lineTS
+			}
+			// The writer caps stored lines anyway; stop buffering a
+			// runaway partial line well before that.
+			if partial.Len() < storage.MaxLineBytes {
+				partial.WriteString(content)
+			}
+			return
+		}
+		logContent := content
+		if partial.Len() > 0 {
+			partial.WriteString(content)
+			logContent = partial.String()
+			partial.Reset()
+			lineTS = partialTS
+		}
+
+		// Probe the first jsonProbeLines non-empty lines to detect JSON logging.
+		if !jsonDecided {
+			if decided, isJSON := probe.observe(logContent); decided {
+				jsonDecided = true
+				if isDefaultContainer {
+					c.setJsonLogging(pod.Namespace, pod.Name, isJSON)
+				}
+			}
+		}
+
+		line := storedLine(lineTS, pod.Namespace, pod.Name, containerName, logContent)
+		c.writeLogLine(writer, pod.Namespace, pod.Name, containerName, lineTS, line)
 	}
 
 	for {
@@ -565,36 +624,49 @@ func (c *Collector) runFileTail(ctx context.Context, pod *corev1.Pod, containerN
 
 		log.Info("log file tail started", zap.String("path", logPath))
 
+		// drain stores every line up to the current end of f. A line whose
+		// end has not been written yet is kept until the next call.
 		reader := bufio.NewReader(f)
-		restarted := false
+		unfinished := ""
+		drain := func() error {
+			for ctx.Err() == nil {
+				data, err := reader.ReadString('\n')
+				unfinished += data
+				if err == io.EOF {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				handleLine(strings.TrimRight(unfinished, "\n"))
+				unfinished = ""
+			}
+			return ctx.Err()
+		}
 
-		for {
-			rawLine, err := reader.ReadString('\n')
-			if err == io.EOF {
-				// Check whether the next log file appeared (container restarted).
-				if _, serr := os.Stat(nextLogPath); serr == nil {
-					log.Info("container restarted, switching log file",
-						zap.String("next", nextLogPath))
-					if watcher != nil {
-						_ = watcher.Remove(logPath)
+		// Read f until there is a later file to move to.
+		next := tailSameFile
+		for next == tailSameFile {
+			err := drain()
+			if err == nil {
+				next = nextTailFile(f, logPath, nextLogPath)
+				switch next {
+				case tailSameFile:
+					if !waitForWrite() {
+						err = ctx.Err()
 					}
-					_ = f.Close()
-					restartCount++
-					now := time.Now().UTC()
-					sep := storedLine(now, pod.Namespace, pod.Name, containerName,
-						fmt.Sprintf("--- container restarted at %s ---", now.Format(time.RFC3339)))
-					if ok := writer.Write(now, sep); !ok {
-						log.Warn("failed to write restart separator, dropped")
+				case tailRotated:
+					// The runtime may still be finishing with the old file.
+					select {
+					case <-ctx.Done():
+					case <-time.After(c.rotationGrace):
 					}
-					partial.Reset()
-					restarted = true
-					break
+					err = drain()
+				case tailRestarted:
+					// Lines may have been added between reaching the end of
+					// the file and seeing that the container restarted.
+					err = drain()
 				}
-				if !waitForWrite() {
-					_ = f.Close()
-					return
-				}
-				continue
 			}
 			if err != nil {
 				if ctx.Err() == nil {
@@ -603,46 +675,57 @@ func (c *Collector) runFileTail(ctx context.Context, pod *corev1.Pod, containerN
 				_ = f.Close()
 				return
 			}
-
-			// Parse CRI/Docker-JSON format and reassemble partial lines.
-			lineTS, content, isPartial := parseCRILogLine(strings.TrimRight(rawLine, "\n"))
-			if isPartial {
-				if partial.Len() == 0 {
-					partialTS = lineTS
-				}
-				// The writer caps stored lines anyway; stop buffering a
-				// runaway partial line well before that.
-				if partial.Len() < storage.MaxLineBytes {
-					partial.WriteString(content)
-				}
-				continue
-			}
-			logContent := content
-			if partial.Len() > 0 {
-				partial.WriteString(content)
-				logContent = partial.String()
-				partial.Reset()
-				lineTS = partialTS
-			}
-
-			// Probe the first jsonProbeLines non-empty lines to detect JSON logging.
-			if !jsonDecided {
-				if decided, isJSON := probe.observe(logContent); decided {
-					jsonDecided = true
-					if isDefaultContainer {
-						c.setJsonLogging(pod.Namespace, pod.Name, isJSON)
-					}
-				}
-			}
-
-			line := storedLine(lineTS, pod.Namespace, pod.Name, containerName, logContent)
-			c.writeLogLine(writer, pod.Namespace, pod.Name, containerName, lineTS, line)
 		}
 
-		if !restarted {
-			return
+		// The watch follows the file rather than its name, so drop it before
+		// the new file of the same name is added.
+		if watcher != nil {
+			_ = watcher.Remove(logPath)
+		}
+		_ = f.Close()
+
+		if next == tailRotated {
+			log.Info("log file rotated, switching to the new file", zap.String("path", logPath))
+			continue
+		}
+
+		log.Info("container restarted, switching log file", zap.String("next", nextLogPath))
+		restartCount++
+		now := time.Now().UTC()
+		sep := storedLine(now, pod.Namespace, pod.Name, containerName,
+			fmt.Sprintf("--- container restarted at %s ---", now.Format(time.RFC3339)))
+		if ok := writer.Write(now, sep); !ok {
+			log.Warn("failed to write restart separator, dropped")
+		}
+		partial.Reset()
+	}
+}
+
+// tailStep is what a file tail does once it reaches the end of its open file.
+type tailStep int
+
+const (
+	tailSameFile  tailStep = iota // wait for more
+	tailRotated                   // logPath is now a different, newer file
+	tailRestarted                 // the container restarted into the next file
+)
+
+// nextTailFile reports whether a later file has taken over from f, which was
+// opened as logPath. Rotation is checked first: when the container has also
+// restarted since, the rotated file's replacement still has to be read.
+//
+// While a rotation is in progress logPath briefly doesn't exist. That is not
+// the end of the log, so the caller keeps waiting on f.
+func nextTailFile(f *os.File, logPath, nextLogPath string) tailStep {
+	if current, err := os.Stat(logPath); err == nil {
+		if open, err := f.Stat(); err == nil && !os.SameFile(open, current) {
+			return tailRotated
 		}
 	}
+	if _, err := os.Stat(nextLogPath); err == nil {
+		return tailRestarted
+	}
+	return tailSameFile
 }
 
 // containerRestartCount returns the restart count for the named container from
