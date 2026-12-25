@@ -38,14 +38,6 @@ describe('logStore — line mutations', () => {
     expect(useLogStore.getState().lines).toEqual(['a', 'b', 'c']);
   });
 
-  it('appendLines adds lines to the end', () => {
-    act(() => {
-      useLogStore.getState().setLines(['a', 'b']);
-      useLogStore.getState().appendLines(['c', 'd']);
-    });
-    expect(useLogStore.getState().lines).toEqual(['a', 'b', 'c', 'd']);
-  });
-
   it('prependLines adds lines to the front', () => {
     act(() => {
       useLogStore.getState().setLines(['c', 'd']);

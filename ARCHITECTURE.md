@@ -115,7 +115,7 @@ The API is `simplelog.v1.LogService`, defined in [`proto/simplelog/v1/log_servic
 |---|---|
 | Browse | `ListNamespaces`, `ListPods`, `ListWorkloads` |
 | Read | `GetLogs` (one pod), `GetWorkloadLogs` (every pod of a workload, merged by timestamp) |
-| Tail | `StreamLogs`, `StreamWorkloadLogs` (with an empty kind and name it tails a whole namespace). A tail follows every container's latest segment and delivers lines as they're written. |
+| Tail | `StreamLogs`, `StreamWorkloadLogs` (with an empty kind and name it tails a whole namespace). A tail follows every container's latest segment and delivers lines as they're written. A workload or namespace tail checks for new pods every 2 seconds and reads them from their first line, so it follows a rollout. The response headers are sent as soon as the tail is running, even if nothing is logged. |
 | Search | `SearchLogs`, streamed |
 | Indexes | `ListIndexes`, `CreateIndex`, `DeleteIndex`, `ListIndexValues`, `GetIndexLogs` |
 | Status | `ListLogFiles` (storage summary and disk usage), `GetStats` (self-metrics) |
@@ -155,7 +155,7 @@ The frontend lives in `frontend/`: React, TypeScript, Vite and MUI. The API clie
 | `/search` | Server-side search. |
 | `/dashboard` | Storage and collection dashboard. |
 
-Global state is a single zustand store (`src/store/logStore.ts`) holding the current selection, the loaded lines, paging tokens and filters. Data fetching lives in hooks under `src/hooks/`. Filtering by search text within the loaded page happens in the browser; server-side search is its own page. A namespace page (`/ns/<ns>`) can also start a live tail of every pod in the namespace.
+Global state is a single zustand store (`src/store/logStore.ts`) holding the current selection, the loaded lines, paging tokens and filters. Data fetching lives in hooks under `src/hooks/`. Filtering by search text within the loaded page happens in the browser; server-side search is its own page. A namespace page (`/ns/<ns>`) can also start a live tail of every pod in the namespace. Live tails reconnect by themselves with backoff (`useLiveTail`) and mark in the log where lines may be missing. They keep the newest 5,000 lines, or 50,000 while the user has scrolled up.
 
 ## Deployment
 

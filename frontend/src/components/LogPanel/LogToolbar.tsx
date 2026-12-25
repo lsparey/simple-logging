@@ -11,6 +11,8 @@ import IconButton from '@mui/material/IconButton';
 import Tooltip from '@mui/material/Tooltip';
 import DownloadIcon from '@mui/icons-material/Download';
 import { useLogStore, makeFormatKey, lineContainer } from '../../store/logStore.js';
+import LiveStatusChip from './LiveStatusChip.js';
+import type { LiveTailStatus } from '../../hooks/useLiveTail.js';
 import JsonFormatModal from './JsonFormatModal.js';
 import LogHistogram from './LogHistogram.js';
 import { candidateJsonKeys } from '../../utils/jsonKeys.js';
@@ -21,10 +23,11 @@ interface Props {
   kind: string;
   name: string;
   liveEnabled: boolean;
+  liveStatus: LiveTailStatus;
   onLiveToggle: (on: boolean) => void;
 }
 
-export default function LogToolbar({ namespace, kind, name, liveEnabled, onLiveToggle }: Props) {
+export default function LogToolbar({ namespace, kind, name, liveEnabled, liveStatus, onLiveToggle }: Props) {
   const {
     searchText,
     setSearchText,
@@ -112,6 +115,7 @@ export default function LogToolbar({ namespace, kind, name, liveEnabled, onLiveT
           label="Live"
           sx={{ ml: 0.5 }}
         />
+        {liveEnabled && liveStatus !== 'live' && <LiveStatusChip status={liveStatus} />}
 
         {containerOptions.length > 1 && (
           <FormControl size="small" sx={{ minWidth: 150 }}>

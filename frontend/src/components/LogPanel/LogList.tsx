@@ -7,6 +7,7 @@ import useMediaQuery from "@mui/material/useMediaQuery";
 import { useTheme } from "@mui/material/styles";
 import LogLine from "./LogLine.js";
 import LogMessageModal from "./LogMessageModal.js";
+import type { LiveTailStatus } from "../../hooks/useLiveTail.js";
 import { useLogStore, type JsonFormat } from "../../store/logStore.js";
 
 const ROW_HEIGHT = 22;
@@ -28,6 +29,7 @@ interface Props {
   jsonFormat?: JsonFormat | null;
   autoScroll: boolean;
   liveEnabled?: boolean;
+  liveStatus?: LiveTailStatus;
   isFetchingMore?: boolean;
   hasOlderLogs?: boolean;
   lineCount?: number;
@@ -45,6 +47,7 @@ export default function LogList({
   jsonFormat,
   autoScroll,
   liveEnabled = false,
+  liveStatus = 'live',
   isFetchingMore = false,
   hasOlderLogs = false,
   selectionKey = 0,
@@ -265,7 +268,7 @@ export default function LogList({
           />
           <Chip
             size="small"
-            label={liveEnabled ? liveChipLabel : chipLabel}
+            label={!liveEnabled ? chipLabel : liveStatus === 'live' ? liveChipLabel : 'NOT CONNECTED'}
             sx={{
               position: "absolute",
               bottom: 8,
@@ -277,7 +280,7 @@ export default function LogList({
               zIndex: 1,
               bgcolor: "background.paper",
               border: 1,
-              borderColor: liveEnabled ? 'success.main' : 'divider',
+              borderColor: !liveEnabled ? 'divider' : liveStatus === 'live' ? 'success.main' : 'warning.main',
             }}
           />
 
