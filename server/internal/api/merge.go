@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -127,17 +126,4 @@ func parseLineTimestamp(line string) time.Time {
 		return time.Time{}
 	}
 	return ts
-}
-
-// tailPodToChannel tails a pod's most recent log segment and sends new lines
-// to ch until ctx is cancelled, switching segments across a UTC day rollover.
-func tailPodToChannel(ctx context.Context, logsRoot, namespace, pod string, ch chan<- string) {
-	_ = tailLatestSegment(ctx, logsRoot, namespace, pod, func(line string) error {
-		select {
-		case ch <- line:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	})
 }

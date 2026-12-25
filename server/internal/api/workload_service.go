@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"sort"
-	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -54,16 +53,20 @@ func (s *LogService) workloadPodsForNamespace(namespace, kind, name string) ([]s
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("read pod meta %q: %v", podName, err))
 		}
-		if meta.OwnerKind == kind && meta.OwnerName == name {
-			pods = append(pods, podName)
-			continue
-		}
-		if kind == "CronJob" && meta.OwnerKind == "Job" && meta.CronJobName == name {
+		if ownedBy(meta, kind, name) {
 			pods = append(pods, podName)
 		}
 	}
 	sort.Strings(pods)
 	return pods, nil
+}
+
+// ownedBy reports whether a pod belongs to the workload (kind, name).
+func ownedBy(meta storage.PodMeta, kind, name string) bool {
+	if meta.OwnerKind == kind && meta.OwnerName == name {
+		return true
+	}
+	return kind == "CronJob" && meta.OwnerKind == "Job" && meta.CronJobName == name
 }
 
 // workloadKey identifies one workload entry: a (kind, name) pair, scoped to
@@ -340,85 +343,4 @@ func (s *LogService) mergedLogsPage(ctx context.Context, namespace string, pods 
 	}
 
 	return lines, nextPageToken, prevPageToken, nil
-}
-
-// StreamWorkloadLogs fans out to a per-pod tail for every currently active
-// pod in the workload and multiplexes their output onto a single stream.
-//
-// Leaving both Kind and Name empty requests a namespace-wide live tail of
-// every pod in the namespace, rather than one workload's pods.
-func (s *LogService) StreamWorkloadLogs(ctx context.Context, r *connect.Request[pb.StreamWorkloadLogsRequest], stream *connect.ServerStream[pb.StreamWorkloadLogsResponse]) error {
-	return s.streamWorkloadLines(ctx, r.Msg, func(line string) error {
-		return stream.Send(&pb.StreamWorkloadLogsResponse{Line: line})
-	})
-}
-
-// streamWorkloadLines implements StreamWorkloadLogs, delivering each line to
-// send.
-func (s *LogService) streamWorkloadLines(ctx context.Context, req *pb.StreamWorkloadLogsRequest, send func(line string) error) error {
-	namespaceWide := req.Kind == "" && req.Name == ""
-	if req.Namespace == "" || (!namespaceWide && (req.Kind == "" || req.Name == "")) {
-		return connect.NewError(connect.CodeInvalidArgument, errors.New("namespace is required, and kind and name must both be set or both be empty"))
-	}
-
-	var pods []string
-	var err error
-	if namespaceWide {
-		pods, err = storage.ListPodDirs(s.logsRoot, req.Namespace)
-	} else {
-		pods, err = s.workloadPodsForNamespace(req.Namespace, req.Kind, req.Name)
-	}
-	if err != nil {
-		return err
-	}
-
-	// Filter to pods that are currently active and have a log file.
-	var activePods []string
-	for _, pod := range pods {
-		if s.active.IsActive(req.Namespace, pod) {
-			activePods = append(activePods, pod)
-		}
-	}
-	// If no active pods, still stream from all pod files so we tail any that
-	// have existing log data and pick up new writes.
-	if len(activePods) == 0 {
-		activePods = pods
-	}
-	if len(activePods) == 0 {
-		if namespaceWide {
-			return connect.NewError(connect.CodeNotFound, fmt.Errorf("no logs found in namespace %s", req.Namespace))
-		}
-		return connect.NewError(connect.CodeNotFound, fmt.Errorf("no logs found for %s %s/%s", req.Kind, req.Namespace, req.Name))
-	}
-
-	lineCh := make(chan string, 64)
-
-	var wg sync.WaitGroup
-	for _, pod := range activePods {
-		wg.Add(1)
-		go func(podName string) {
-			defer wg.Done()
-			tailPodToChannel(ctx, s.logsRoot, req.Namespace, podName, lineCh)
-		}(pod)
-	}
-
-	// Close lineCh once all tailers exit so the range below terminates.
-	go func() {
-		wg.Wait()
-		close(lineCh)
-	}()
-
-	for {
-		select {
-		case line, ok := <-lineCh:
-			if !ok {
-				return nil
-			}
-			if err := send(line); err != nil {
-				return err
-			}
-		case <-ctx.Done():
-			return nil
-		}
-	}
 }

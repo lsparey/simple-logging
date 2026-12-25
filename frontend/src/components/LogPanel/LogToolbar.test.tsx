@@ -20,6 +20,7 @@ function renderToolbar(props: Partial<React.ComponentProps<typeof LogToolbar>> =
       kind="Pod"
       name="my-pod"
       liveEnabled={false}
+      liveStatus="connecting"
       onLiveToggle={() => {}}
       {...props}
     />,

@@ -64,6 +64,8 @@ type LogService struct {
 	// metrics backs GetStats and the search counters. Nil (the default)
 	// makes GetStats report zeros.
 	metrics *metrics.Metrics
+
+	tailTiming tailTiming
 }
 
 // SetMetrics makes the service record search metrics in m and report m from
@@ -86,7 +88,7 @@ func NewLogService(logsRoot string, active ActiveChecker, jsonLogging JsonLoggin
 
 // NewLogServiceWithIndexes creates a LogService using a shared index manager.
 func NewLogServiceWithIndexes(logsRoot string, active ActiveChecker, jsonLogging JsonLoggingChecker, indexManager *indexes.Manager) *LogService {
-	return &LogService{logsRoot: logsRoot, active: active, jsonLogging: jsonLogging, indexes: indexManager}
+	return &LogService{logsRoot: logsRoot, active: active, jsonLogging: jsonLogging, indexes: indexManager, tailTiming: defaultTailTiming}
 }
 
 // ListNamespaces returns the names of all namespace subdirectories under logsRoot.
@@ -381,19 +383,6 @@ func findChunkIndex(chunks []logChunk, container, segment string) int {
 		}
 	}
 	return -1
-}
-
-// latestSegmentPath returns the path of the newest segment for a container,
-// or "" if it has none.
-func latestSegmentPath(logsRoot, namespace, pod, container string) (string, error) {
-	segments, err := storage.ListSegments(logsRoot, namespace, pod, container)
-	if err != nil {
-		return "", err
-	}
-	if len(segments) == 0 {
-		return "", nil
-	}
-	return filepath.Join(storage.ContainerDir(logsRoot, namespace, pod, container), segments[len(segments)-1]+".log"), nil
 }
 
 // logsPageToken is a GetLogs pagination cursor: which segment and byte offset
@@ -745,143 +734,6 @@ func (cr *countingReader) Read(p []byte) (n int, err error) {
 	return
 }
 
-// tailLatestSegment follows every container of a pod, delivering each line
-// written after the call to onLine, until ctx is cancelled or onLine returns
-// an error. For each container it reads the latest segment, moving to a
-// newer one when a UTC day rollover creates it. A container whose first logs
-// appear after the tail started (a sidecar added on restart, say) is picked
-// up from the start of its segment. Lines from different containers are
-// delivered as they're read, so they're interleaved in near-real time rather
-// than strictly by timestamp.
-func tailLatestSegment(ctx context.Context, logsRoot, namespace, pod string, onLine func(string) error) error {
-	containers, err := storage.ListContainers(logsRoot, namespace, pod)
-	if err != nil {
-		return err
-	}
-	if len(containers) == 0 {
-		return os.ErrNotExist
-	}
-
-	tails := make(map[string]*segmentTail)
-	defer func() {
-		for _, t := range tails {
-			t.close()
-		}
-	}()
-	for _, container := range containers {
-		t := &segmentTail{}
-		if err := t.follow(logsRoot, namespace, pod, container, true); err != nil {
-			return err
-		}
-		tails[container] = t
-	}
-
-	for {
-		for _, container := range sortedKeys(tails) {
-			if err := tails[container].drain(onLine); err != nil {
-				return err
-			}
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(250 * time.Millisecond):
-		}
-
-		// Move to a newer segment after a day rollover, and pick up new
-		// containers from the start of their segment.
-		containers, err := storage.ListContainers(logsRoot, namespace, pod)
-		if err != nil {
-			continue // the pod dir may be mid-cleanup; retry next tick
-		}
-		for _, container := range containers {
-			t, known := tails[container]
-			if !known {
-				t = &segmentTail{}
-				tails[container] = t
-			}
-			if err := t.follow(logsRoot, namespace, pod, container, false); err != nil {
-				return err
-			}
-		}
-	}
-}
-
-// segmentTail follows one container's latest log segment.
-type segmentTail struct {
-	path    string
-	f       *os.File
-	br      *bufio.Reader
-	partial strings.Builder // a line read before its newline was written
-}
-
-// follow makes t read container's latest segment, reopening if that is a
-// different file from the one t has open. A newly opened file is read from
-// its end when atEnd is set (skipping history), and from its start otherwise.
-func (t *segmentTail) follow(logsRoot, namespace, pod, container string, atEnd bool) error {
-	latest, err := latestSegmentPath(logsRoot, namespace, pod, container)
-	if err != nil || latest == "" || latest == t.path {
-		return nil // nothing (new) to follow yet
-	}
-	f, err := os.Open(latest)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	if atEnd {
-		if _, err := f.Seek(0, io.SeekEnd); err != nil {
-			f.Close()
-			return err
-		}
-	}
-	t.close()
-	t.path, t.f = latest, f
-	t.br = bufio.NewReader(f)
-	t.partial.Reset()
-	return nil
-}
-
-// drain delivers every complete line available so far.
-func (t *segmentTail) drain(onLine func(string) error) error {
-	if t.br == nil {
-		return nil
-	}
-	for {
-		chunk, err := t.br.ReadString('\n')
-		t.partial.WriteString(chunk)
-		if err == io.EOF {
-			return nil // keep any partial line until its newline arrives
-		}
-		if err != nil {
-			return err
-		}
-		line := strings.TrimRight(t.partial.String(), "\r\n")
-		t.partial.Reset()
-		if err := onLine(line); err != nil {
-			return err
-		}
-	}
-}
-
-func (t *segmentTail) close() {
-	if t.f != nil {
-		t.f.Close()
-		t.f, t.br = nil, nil
-	}
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 // StreamLogs tails a pod's most recent log segment and streams new lines as
 // they arrive, switching segments across a UTC day rollover. It starts from
 // the current end of the segment so only lines written after the call begins
@@ -892,13 +744,23 @@ func (s *LogService) StreamLogs(ctx context.Context, r *connect.Request[pb.Strea
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("namespace and pod are required"))
 	}
 
-	err := tailLatestSegment(ctx, s.logsRoot, req.Namespace, req.Pod, func(line string) error {
+	tail := newPodTail(s.logsRoot, req.Namespace, req.Pod)
+	defer tail.close()
+	if err := tail.skipHistory(); err != nil {
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("read log segment: %v", err))
+	}
+	if len(tail.containers) == 0 {
+		return connect.NewError(connect.CodeNotFound, fmt.Errorf("no logs found for pod %s/%s", req.Namespace, req.Pod))
+	}
+	// Send the headers now, so the client knows the tail is running even if
+	// the pod logs nothing.
+	if err := stream.Send(nil); err != nil {
+		return err
+	}
+	err := tail.run(ctx, s.tailTiming, nil, func(line string) error {
 		return stream.Send(&pb.StreamLogsResponse{Line: line})
 	})
 	if err != nil {
-		if os.IsNotExist(err) {
-			return connect.NewError(connect.CodeNotFound, fmt.Errorf("no logs found for pod %s/%s", req.Namespace, req.Pod))
-		}
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("read log segment: %v", err))
 	}
 	return nil

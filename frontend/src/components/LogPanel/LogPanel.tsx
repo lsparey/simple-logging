@@ -53,7 +53,7 @@ export default function LogPanel() {
     !liveEnabled ? name : null,
     filters,
   );
-  useWorkloadLogStream(namespace, kind, name, liveEnabled);
+  const liveStatus = useWorkloadLogStream(namespace, kind, name, liveEnabled, autoScroll);
 
   const filteredLines = useFilteredLines();
   const jsonFormat = namespace && kind && name ? (jsonFormats[makeFormatKey(namespace, kind, name)] ?? null) : null;
@@ -139,6 +139,7 @@ export default function LogPanel() {
         kind={kind}
         name={name}
         liveEnabled={liveEnabled}
+        liveStatus={liveStatus}
         onLiveToggle={handleLiveToggle}
       />
 
@@ -153,6 +154,7 @@ export default function LogPanel() {
           jsonFormat={jsonFormat}
           autoScroll={autoScroll}
           liveEnabled={liveEnabled}
+          liveStatus={liveStatus}
           isFetchingMore={isFetchingMore}
           hasOlderLogs={!!prevPageToken}
           lineCount={filteredLines.length}
