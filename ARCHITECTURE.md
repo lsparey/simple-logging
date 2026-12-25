@@ -135,6 +135,8 @@ The API is `simplelog.v1.LogService`, defined in [`proto/simplelog/v1/log_servic
 | `/config.js` | Runtime settings for the frontend. |
 | `/` | The UI. Unknown paths fall back to `index.html`, so client-side routes work. |
 
+**Names.** Every namespace, pod and container name in a request must be a valid Kubernetes name, which keeps paths inside the store. The `nameValidator` interceptor (`api/names.go`) checks these fields by name for every RPC; `/download` makes the same check itself. A new request field that becomes part of a path needs an entry in `nameRules`.
+
 **Middleware.** CORS is off unless `CORS_ALLOWED_ORIGINS` is set. Basic auth, when enabled, wraps everything except `/healthz`, `/readyz` and `/metrics`. CORS wraps auth, so preflight requests (which never carry credentials) are answered first.
 
 ### Migration from v0.11

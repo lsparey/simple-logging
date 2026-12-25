@@ -357,7 +357,7 @@ Two independent tag series are published to [`lsparey/simple-logging`](https://h
 helm uninstall simple-logging --namespace simple-logging
 ```
 
-> **Note:** Uninstalling does not delete the PVC. To remove persisted logs, delete the PVC manually: `kubectl delete pvc -n simple-logging -l app.kubernetes.io/instance=simple-logging`
+> **Note:** Uninstalling deletes the PVC the chart created, and every stored log with it (unless the volume's reclaim policy is `Retain`). To keep logs across uninstalls, create a PVC yourself and set `persistence.existingClaim`; the chart never deletes that one.
 
 ## Contributing
 

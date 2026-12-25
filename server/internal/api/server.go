@@ -7,7 +7,9 @@ import (
 	"net"
 	"net/http"
 	"sync/atomic"
+	"time"
 
+	"connectrpc.com/connect"
 	connectcors "connectrpc.com/cors"
 	"github.com/rs/cors"
 	"go.uber.org/zap"
@@ -115,6 +117,10 @@ func NewServer(opts ServerOptions, log *zap.Logger) *Server {
 		Handler:     handler,
 		Protocols:   &protocols,
 		BaseContext: func(net.Listener) context.Context { return baseCtx },
+		// Don't let slow or idle clients hold connections open. There is no
+		// WriteTimeout, as it would end live tails.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 	return s
 }
@@ -122,7 +128,7 @@ func NewServer(opts ServerOptions, log *zap.Logger) *Server {
 // SetService starts serving svc on the API routes and marks the server ready.
 func (s *Server) SetService(svc *LogService) {
 	api := http.NewServeMux()
-	api.Handle(simplelogv1connect.NewLogServiceHandler(svc))
+	api.Handle(simplelogv1connect.NewLogServiceHandler(svc, connect.WithInterceptors(nameValidator{})))
 	api.HandleFunc("/download", downloadHandler(svc))
 	s.api.Store(api)
 	s.log.Info("API ready")
