@@ -42,6 +42,12 @@ func downloadHandler(svc *LogService) http.HandlerFunc {
 			http.Error(w, "ns is required", http.StatusBadRequest)
 			return
 		}
+		for field, value := range map[string]string{"namespace": ns, "pod": pod, "container": container} {
+			if err := checkName(field, value); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
 		havePod := pod != ""
 		haveWorkload := kind != "" && name != ""
 		if havePod == haveWorkload {

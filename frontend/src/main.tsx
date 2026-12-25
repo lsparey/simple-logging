@@ -56,9 +56,11 @@ function showGlobalError(message: string) {
   });
   el.innerHTML = `
     <h2 style="margin:0;color:#333">Something went wrong</h2>
-    <pre style="background:#f5f5f5;padding:1rem;border-radius:4px;max-width:80vw;overflow:auto;font-size:0.8rem;color:#c62828;white-space:pre-wrap">${message}</pre>
+    <pre data-message style="background:#f5f5f5;padding:1rem;border-radius:4px;max-width:80vw;overflow:auto;font-size:0.8rem;color:#c62828;white-space:pre-wrap"></pre>
     <button onclick="window.location.reload()" style="padding:0.5rem 1rem;cursor:pointer">Reload</button>
   `;
+  // As text, not markup: the message can contain anything, log content included.
+  el.querySelector('[data-message]')!.textContent = message;
   document.body.appendChild(el);
 }
 
